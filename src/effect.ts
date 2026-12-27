@@ -7,16 +7,16 @@ export declare type EffectFunc = (value: TrackValue, firstRun: boolean, abortSig
 export enum EffectState {
     Initial,
     Running,
-    Waiting,
-    Scheduled,
+    Fresh,      // has run (even if it threw) with the latest dependencies
+    Stale,      // dependencies might be modified, has to revalidate
 };
 
-export const InSyncSymbol = Symbol('inSync');
+export const NotModifiedSymbol = Symbol('notModified');
 
 enum DependencyState {
-    Valid,          // effect has read the latest value
-    Invalidated,    // value the effect has read might be out of date
-    Expired,        // value the effect has read is out of date
+    Fresh,          // effect has read the latest value
+    Stale,          // value might differ from the one the effect has read
+    Modified,       // value differs from the one the effect has read
 };
 
 interface AbortHandler {
@@ -75,7 +75,7 @@ export default class Effect implements Dependent {
         if (dependency === undefined) {
             return undefined;
         }
-        this.#dependencies.set(dependency, DependencyState.Valid);
+        this.#dependencies.set(dependency, DependencyState.Fresh);
         dependency.addDependent(this);
         return dependency.value;
     }
@@ -84,42 +84,42 @@ export default class Effect implements Dependent {
 
     run() {
         let firstRun = this.#state === EffectState.Initial;
-        let checkInSync = this.#state === EffectState.Scheduled;
+        let shouldRevalidate = this.#state === EffectState.Stale;
 
         this.#state = EffectState.Running;
 
         const run = this.#currentRun = Symbol();
         // once disposed (or replaced by a new run) this run must not change state or track dependencies
-        const isStale = () => this.#currentRun !== run;
+        const isObsolete = () => this.#currentRun !== run;
         const trackDependency = ((dependency?: Dependency<unknown>) =>
-            isStale() ? dependency?.value : this.#trackDependency(dependency)) as TrackValue;
+            isObsolete() ? dependency?.value : this.#trackDependency(dependency)) as TrackValue;
 
         const getResult = (): unknown | Promise<unknown> => {
-            if (checkInSync) {
+            if (shouldRevalidate) {
                 const abortHandler = this.#abortHandler = createAbortHandler();
 
-                const completeCheck = (inSync: boolean) => {
-                    if (abortHandler.aborted && !isStale()) {
-                        // invalidated while checking, check again with the latest values
+                const completeRevalidation = (notModified: boolean) => {
+                    if (abortHandler.aborted && !isObsolete()) {
+                        // invalidated while revalidating, revalidate again with the latest values
                         return getResult();
                     }
-                    if (inSync && !isStale()) {
-                        this.#state = EffectState.Waiting;
+                    if (notModified && !isObsolete()) {
+                        this.#state = EffectState.Fresh;
                         this.#abortHandler = undefined;
-                        return InSyncSymbol;
+                        return NotModifiedSymbol;
                     }
-                    checkInSync = false;
+                    shouldRevalidate = false;
                     return getResult();
                 };
 
-                const inSyncMaybePromise = this.dependenciesInSync(abortHandler);
-                if (inSyncMaybePromise instanceof Promise) {
-                    return inSyncMaybePromise.then(completeCheck);
+                const notModifiedMaybePromise = this.revalidateDependencies(abortHandler);
+                if (notModifiedMaybePromise instanceof Promise) {
+                    return notModifiedMaybePromise.then(completeRevalidation);
                 }
-                return completeCheck(inSyncMaybePromise);
+                return completeRevalidation(notModifiedMaybePromise);
             }
 
-            if (isStale()) {
+            if (isObsolete()) {
                 resolveRunPromise();
                 // computed value might still be awaited
                 return this.#computed ? this.#effect(trackDependency, firstRun, new AbortController().signal) : undefined;
@@ -129,9 +129,9 @@ export default class Effect implements Dependent {
             const abortHandler = this.#abortHandler = createAbortHandler();
 
             const completeRun = (resolve: boolean, result: unknown, err: unknown, async: boolean) => {
-                if (isStale()) {
+                if (isObsolete()) {
                     resolveRunPromise();
-                    // nobody awaits a stale effect, its rejection (most likely AbortError) would be unhandled
+                    // nobody awaits an obsolete effect, its rejection (most likely AbortError) would be unhandled
                     if (resolve || (async && !this.#computed)) {
                         return result;
                     }
@@ -140,14 +140,14 @@ export default class Effect implements Dependent {
 
                 if (abortHandler.aborted) {
                     firstRun = false;
-                    checkInSync = false;
+                    shouldRevalidate = false;
                     if (this.#computed || async) {
                         return getResult();
                     }
                     return Promise.resolve().then(() => getResult());
                 }
 
-                this.#state = EffectState.Waiting;
+                this.#state = EffectState.Fresh;
                 this.#abortHandler = undefined;
                 resolveRunPromise();
 
@@ -162,8 +162,8 @@ export default class Effect implements Dependent {
                 const resultMaybePromise = this.#effect(trackDependency, firstRun, abortHandler.controller.signal);
                 if (resultMaybePromise instanceof Promise) {
                     return Promise.race([resultMaybePromise, abortHandler.promise])
-                        // computed value might still be awaited, so stale run has to provide the actual result
-                        .then((result) => completeRun(true, isStale() && this.#computed ? resultMaybePromise : result, undefined, true))
+                        // computed value might still be awaited, so obsolete run has to provide the actual result
+                        .then((result) => completeRun(true, isObsolete() && this.#computed ? resultMaybePromise : result, undefined, true))
                         .catch((err) => completeRun(false, undefined, err, true));
                 }
                 return completeRun(true, resultMaybePromise, undefined, false);
@@ -179,40 +179,39 @@ export default class Effect implements Dependent {
         return getResult();
     }
 
-    private dependenciesInSync(abortHandler: AbortHandler): boolean | Promise<boolean> {
-        // only Computed can turn out to be unchanged, there is no need to wait for anything else
-        for (const [dependency, state] of this.#dependencies) {
-            if (state === DependencyState.Expired || state === DependencyState.Invalidated && !(dependency instanceof Effect)) {
+    private revalidateDependencies(abortHandler: AbortHandler): boolean | Promise<boolean> {
+        // nothing to revalidate against
+        if (this.#dependencies.size === 0) {
+            return false;
+        }
+        // there is no need to wait for anything else
+        for (const state of this.#dependencies.values()) {
+            if (state === DependencyState.Modified) {
                 return false;
             }
         }
 
-        const isValid = (dependency: Dependency<unknown>) => this.#dependencies.get(dependency) === DependencyState.Valid;
+        const isFresh = (dependency: Dependency<unknown>) => this.#dependencies.get(dependency) === DependencyState.Fresh;
         const iterator = this.#dependencies.entries();
         const checkNext = (): boolean | Promise<boolean> => {
             for (const [dependency, state] of iterator) {
-                if (state === DependencyState.Valid) {
+                if (state === DependencyState.Fresh) {
                     continue;
                 }
 
                 let result: unknown;
                 try {
                     result = dependency.value;
-                } catch (err) {
-                    // same as when the effect function throws, later changes must be able to run it again
-                    if (this.#currentRun) {    // not disposed
-                        this.#state = EffectState.Waiting;
-                        this.#abortHandler = undefined;
-                    }
-                    throw err;
+                } catch {
+                    // counts as modified (unless reported as fresh), the effect function gets the error when it reads the dependency
                 }
 
-                // result does not matter, check will be restarted
+                // result does not matter, revalidation will be restarted
                 if (abortHandler.aborted) {
                     return false;
                 }
-                // might be validated synchronously, even if the value is a pending promise
-                if (isValid(dependency)) {
+                // might be reported as fresh synchronously, even if the value is a pending promise
+                if (isFresh(dependency)) {
                     continue;
                 }
                 if (!(result instanceof Promise)) {
@@ -220,7 +219,7 @@ export default class Effect implements Dependent {
                 }
 
                 const completeWait = () =>
-                    !abortHandler.aborted && isValid(dependency) && checkNext();
+                    !abortHandler.aborted && isFresh(dependency) && checkNext();
                 return Promise.race([result, abortHandler.promise]).then(completeWait, completeWait);
             }
             return true;
@@ -235,36 +234,39 @@ export default class Effect implements Dependent {
         this.#dependencies.clear();
     }
 
-    invalidate(dependency?: Dependency<unknown>) {
-        // once expired, it stays expired until the effect reads it again
-        if (dependency && this.#dependencies.get(dependency) !== DependencyState.Expired) {
-            this.#dependencies.set(dependency, DependencyState.Invalidated);
+    softInvalidate(dependency?: Dependency<unknown>) {
+        // once modified, it stays modified until the effect reads it again
+        if (dependency && this.#dependencies.get(dependency) !== DependencyState.Modified) {
+            this.#dependencies.set(dependency, DependencyState.Stale);
         }
+        this.schedule();
+    }
 
+    hardInvalidate(dependency?: Dependency<unknown>) {
+        for (const modified of dependency ? [dependency] : this.#dependencies.keys()) {
+            this.#dependencies.set(modified, DependencyState.Modified);
+        }
+        this.schedule();
+    }
+
+    private schedule() {
         if (this.#state === EffectState.Running && !this.#abortHandler?.aborted) {
             this.#abortHandler?.abort();
-        } else if (this.#state === EffectState.Waiting) {
-            this.#state = EffectState.Scheduled;
+        } else if (this.#state === EffectState.Fresh) {
+            this.#state = EffectState.Stale;
             Promise.resolve().then(() => {
                 // might be disposed or already run in the meantime
-                if (this.#state === EffectState.Scheduled) {
+                if (this.#state === EffectState.Stale) {
                     return this.run();
                 }
             });
         }
     }
 
-    validate(dependency: Dependency<unknown>) {
-        // when already expired, the value is equal to one that the effect has not read
-        if (this.#dependencies.get(dependency) === DependencyState.Invalidated) {
-            this.#dependencies.set(dependency, DependencyState.Valid);
-        }
-    }
-
-    expire(dependency: Dependency<unknown>) {
-        // when valid, the effect has already read the new value
-        if (this.#dependencies.get(dependency) === DependencyState.Invalidated) {
-            this.#dependencies.set(dependency, DependencyState.Expired);
+    reportFresh(dependency: Dependency<unknown>) {
+        // when already modified, the value is equal to one that the effect has not read
+        if (this.#dependencies.get(dependency) === DependencyState.Stale) {
+            this.#dependencies.set(dependency, DependencyState.Fresh);
         }
     }
 

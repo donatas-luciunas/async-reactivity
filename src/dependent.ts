@@ -1,8 +1,11 @@
 import Dependency from "./dependency.js";
 
 export default interface Dependent {
-    invalidate(dependency?: Dependency<unknown>): void;
-    validate(dependency: Dependency<unknown>): void;
-    expire?(dependency: Dependency<unknown>): void;
+    /** dependency might be modified, revalidate before running again */
+    softInvalidate(dependency?: Dependency<unknown>): void;
+    /** dependency is modified, run again without revalidating */
+    hardInvalidate(dependency?: Dependency<unknown>): void;
+    /** soft invalidated dependency turned out to be not modified */
+    reportFresh(dependency: Dependency<unknown>): void;
     dispose(): void;
 }

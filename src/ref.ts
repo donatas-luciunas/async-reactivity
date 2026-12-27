@@ -46,7 +46,7 @@ export default class Ref<T> implements Dependency<T> {
 
     public invalidate(): void {
         for (const dependent of this.#dependents) {
-            dependent.invalidate(this);
+            dependent.hardInvalidate(this);
         }
     }
 }

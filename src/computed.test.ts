@@ -1,6 +1,6 @@
 import 'mocha';
 import assert from 'assert';
-import { Computed, Ref } from './index.js';
+import { Computed, Effect, Ref } from './index.js';
 
 describe('computed', function () {
 
@@ -151,7 +151,7 @@ describe('computed', function () {
             assert.strictEqual(gate, 1);
         });
 
-        it('ignore in sync dependencies', function () {
+        it('ignore fresh dependencies', function () {
             let gate = 0;
             const a = new Ref(5);
             const b = new Computed((value) => {
@@ -185,7 +185,7 @@ describe('computed', function () {
             assert.strictEqual(c.value, 6);
             assert.strictEqual(gate, 1);
 
-            c.forceInvalidate();
+            c.hardInvalidate();
             assert.strictEqual(c.value, 6);
             assert.strictEqual(gate, 2);
         });
@@ -229,9 +229,183 @@ describe('computed', function () {
 
             assert.strictEqual(a.value, 5);
         });
+
+        describe('cached error', function () {
+            // throws while the ref is true
+            const setup = (initial = false) => {
+                const t = new Ref(initial);
+                const counter = { runs: 0 };
+                const bad = new Computed(value => {
+                    counter.runs++;
+                    if (value(t)) {
+                        throw new Error('bad');
+                    }
+                    return 1;
+                });
+                return { t, bad, counter };
+            };
+            const getError = (computed: { value: unknown }) => {
+                try {
+                    computed.value;
+                } catch (err) {
+                    return err;
+                }
+                assert.fail('did not throw');
+            };
+
+            it('repeated reads throw the same error without computing', function () {
+                const { t, bad, counter } = setup();
+                assert.strictEqual(bad.value, 1);
+                t.value = true;
+                counter.runs = 0;
+                const error = getError(bad);
+                assert.match(String(error), /bad/);
+                assert.strictEqual(getError(bad), error);
+                assert.strictEqual(getError(bad), error);
+                assert.strictEqual(counter.runs, 1);
+            });
+
+            it('first computation throws', function () {
+                const { bad, counter } = setup(true);
+                const error = getError(bad);
+                assert.strictEqual(getError(bad), error);
+                assert.strictEqual(counter.runs, 1);
+            });
+
+            it('falsy error', function () {
+                const a = new Computed(() => { throw undefined; });
+                assert.strictEqual(getError(a), undefined);
+                assert.strictEqual(getError(a), undefined);
+            });
+
+            it('recovers after dependency changes', function () {
+                const a = new Ref(1);
+                const b = new Computed(value => {
+                    if (value(a) === 2) {
+                        throw new Error('bad');
+                    }
+                    return value(a);
+                });
+                for (const next of [1, 3]) {
+                    a.value = 2;
+                    assert.throws(() => b.value, /bad/);
+                    assert.throws(() => b.value, /bad/);
+                    a.value = next;
+                    assert.strictEqual(b.value, next);
+                    assert.strictEqual(b.value, next);
+                }
+            });
+
+            it('dependent computed throws and recovers', function () {
+                const { t, bad } = setup();
+                let runs = 0;
+                const c = new Computed(value => {
+                    runs++;
+                    return value(bad) + 1;
+                });
+                assert.strictEqual(c.value, 2);
+                for (let i = 0; i < 2; i++) {
+                    t.value = true;
+                    runs = 0;
+                    const error = getError(c);
+                    assert.strictEqual(getError(c), error);
+                    assert.strictEqual(getError(bad), error);
+                    assert.strictEqual(runs, 1);
+                    t.value = false;
+                    assert.strictEqual(c.value, 2);
+                    assert.strictEqual(c.value, 2);
+                }
+            });
+
+            it('is kept when dependencies turn out to be not modified', function () {
+                const a = new Ref(1);
+                const odd = new Computed(value => value(a) % 2);
+                let runs = 0;
+                const b = new Computed(value => {
+                    runs++;
+                    value(odd);
+                    throw new Error('bad');
+                });
+                const error = getError(b);
+                a.value = 3;
+                assert.strictEqual(getError(b), error);
+                assert.strictEqual(runs, 1);
+            });
+
+            it('is kept when async dependencies turn out to be not modified', async function () {
+                const a = new Ref(1);
+                const odd = new Computed(async value => value(a) % 2);
+                const b = new Computed((value): unknown => {
+                    value(odd);
+                    throw new Error('bad');
+                });
+                const error = getError(b);
+                await odd.value;
+                a.value = 3;
+                // revalidation is async, so the error is too
+                await assert.rejects(async () => await b.value, err => err === error);
+            });
+
+            it('hardInvalidate and reset clear it', function () {
+                let fail = true;
+                const a = new Computed(() => {
+                    if (fail) {
+                        throw new Error('bad');
+                    }
+                    return 1;
+                });
+                for (const clear of [() => a.hardInvalidate(), () => a.reset()]) {
+                    fail = true;
+                    a.reset();
+                    assert.throws(() => a.value, /bad/);
+                    fail = false;
+                    assert.throws(() => a.value, /bad/);
+                    clear();
+                    assert.strictEqual(a.value, 1);
+                }
+            });
+
+            it('effect that catches it runs on error and after recovery', async function () {
+                const { t, bad } = setup();
+                const log: unknown[] = [];
+                const effect = new Effect(value => {
+                    try {
+                        log.push(value(bad));
+                    } catch (err) {
+                        log.push((err as Error).message);
+                    }
+                });
+                for (const next of [true, false, true, false]) {
+                    t.value = next;
+                    await new Promise(resolve => setTimeout(resolve));
+                }
+                assert.deepStrictEqual(log, [1, 'bad', 1, 'bad', 1]);
+                effect.dispose();
+            });
+        });
     });
 
     describe('async', function () {
+
+        it('repeated reads keep rejecting', async function () {
+            const a = new Ref(false);
+            let runs = 0;
+            const b = new Computed(async value => {
+                runs++;
+                if (value(a)) {
+                    throw new Error('bad');
+                }
+                return 1;
+            });
+            assert.strictEqual(await b.value, 1);
+            a.value = true;
+            runs = 0;
+            await assert.rejects(b.value, /bad/);
+            await assert.rejects(b.value, /bad/);
+            assert.strictEqual(runs, 1);
+            a.value = false;
+            assert.strictEqual(await b.value, 1);
+        });
 
         it('getter', async function () {
             const a = new Computed(async () => {
@@ -332,7 +506,7 @@ describe('computed', function () {
                 return value(a) + 2;
             });
             assert.strictEqual(await b.value, 7);
-            b.forceInvalidate();
+            b.hardInvalidate();
             const promise = b.value;
             a.value = 6;
             assert.strictEqual(await promise, 8);
@@ -352,7 +526,7 @@ describe('computed', function () {
                 return sum;
             });
             assert.strictEqual(await c.value, 15);
-            c.forceInvalidate();
+            c.hardInvalidate();
             const promise = c.value;
             await new Promise(resolve => setTimeout(resolve, 60));
             a.value = 10;
@@ -397,7 +571,7 @@ describe('computed', function () {
 
             const v = b.value;
             await new Promise(resolve => setTimeout(resolve, 5));
-            b.forceInvalidate();
+            b.hardInvalidate();
             assert.strictEqual(await v, 5);
             assert.strictEqual(gate, 1);
         });
@@ -422,7 +596,7 @@ describe('computed', function () {
             assert.strictEqual(gate, 1);
         });
 
-        it('ignore in sync dependencies', async function () {
+        it('ignore fresh dependencies', async function () {
             let gate = 0;
             const a = new Ref(5);
             const b = new Computed(async (value) => {
