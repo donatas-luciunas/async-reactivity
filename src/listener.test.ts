@@ -150,4 +150,26 @@ describe('listener', function () {
         await new Promise(resolve => setTimeout(resolve, 20));
         assert.strictEqual(gate, 1);
     });
+
+    it('start and stop are not reachable', async function () {
+        let started = 0;
+        let stopped = 0;
+        const listener = new Listener(1, () => { started++; }, () => { stopped++; });
+
+        assert.strictEqual('start' in listener, false);
+        assert.strictEqual('stop' in listener, false);
+
+        const w1 = new Watcher(listener, () => { });
+        const w2 = new Watcher(listener, () => { });
+        assert.strictEqual(started, 1);
+
+        w1.dispose();
+        await new Promise(resolve => setTimeout(resolve));
+        assert.strictEqual(stopped, 0);
+
+        w2.dispose();
+        await new Promise(resolve => setTimeout(resolve));
+        assert.strictEqual(started, 1);
+        assert.strictEqual(stopped, 1);
+    });
 });

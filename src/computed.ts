@@ -12,38 +12,40 @@ export declare type ComputeFuncScoped<T1, T2> = (value: TrackValue, scope: T1, p
 class CircularDependencyError extends Error { }
 
 export default class Computed<T> extends Effect implements Dependent, Dependency<T> {
-    private oldValue?: T;
-    private _value?: T;
-    getter: ComputeFunc<T>;
-    isEqual: typeof defaultIsEqual<T>;
-    private dependents = new Set<Dependent>();
-    private deferrer?: Deferrer;
+    #oldValue?: T;
+    #value?: T;
+    #isEqual: typeof defaultIsEqual<T>;
+    #dependents = new Set<Dependent>();
+    #deferrer?: Deferrer;
 
     constructor(getter: ComputeFunc<T>, isEqual = defaultIsEqual<T>, timeToLive?: number) {
 
         super(((value, _firstRun, abortSignal) => {
-            return getter(value, this.oldValue, abortSignal);
+            return getter(value, this.#oldValue, abortSignal);
         }), true);
 
-        this.getter = getter;
-        this.isEqual = isEqual;
+        this.#isEqual = isEqual;
 
         if (timeToLive !== undefined) {
-            this.deferrer = new Deferrer(debounce(() => {
-                if (this.dependents.size === 0) {
+            this.#deferrer = new Deferrer(debounce(() => {
+                if (this.#dependents.size === 0) {
                     this.reset();
                 }
             }, timeToLive));
         }
     }
 
+    private get _value(): T | undefined {
+        return this.#value;
+    }
+
     public get value(): T {
         if (this.state === EffectState.Initial || this.state === EffectState.Scheduled) {
-            this.oldValue = this._value!;
+            this.#oldValue = this.#value!;
             const newValue = this.run() as T;
             if (newValue instanceof Promise) {
                 // @ts-expect-error
-                this._value = Promise.allSettled([newValue, this.oldValue])
+                this.#value = Promise.allSettled([newValue, this.#oldValue])
                     .then(([newValueResult, oldValueResult]) => {
                         const newValue = newValueResult.status === 'fulfilled' ? newValueResult.value : newValueResult.reason;
                         const oldValue = oldValueResult.status === 'fulfilled' ? oldValueResult.value : oldValueResult.reason;
@@ -51,11 +53,11 @@ export default class Computed<T> extends Effect implements Dependent, Dependency
                             this.validateDependents();
                             return oldValue;
                         }
-                        if (this.dependents.size > 0 && newValueResult.status === oldValueResult.status && this.isEqual(newValue, oldValue)) {
+                        if (this.#dependents.size > 0 && newValueResult.status === oldValueResult.status && this.#isEqual(newValue, oldValue)) {
                             this.validateDependents();
                         }
                         if (this.state === EffectState.Waiting) {
-                            this.oldValue = undefined;
+                            this.#oldValue = undefined;
                         }
                         return newValueResult.status === 'fulfilled' ? newValue : Promise.reject(newValue);
                     });
@@ -63,20 +65,20 @@ export default class Computed<T> extends Effect implements Dependent, Dependency
                 if (newValue === InSyncSymbol) {
                     this.validateDependents();
                 } else {
-                    this._value = newValue;
-                    if (this.dependents.size > 0 && this.isEqual(newValue, this.oldValue)) {
+                    this.#value = newValue;
+                    if (this.#dependents.size > 0 && this.#isEqual(newValue, this.#oldValue)) {
                         this.validateDependents();
                     }
                 }
-                this.oldValue = undefined;
+                this.#oldValue = undefined;
             }
         }
 
-        return this._value!;
+        return this.#value!;
     }
 
     private validateDependents() {
-        for (const dependent of this.dependents) {
+        for (const dependent of this.#dependents) {
             dependent.validate(this);
         }
     }
@@ -85,18 +87,18 @@ export default class Computed<T> extends Effect implements Dependent, Dependency
         if (this.dependencies.has(dependent as any)) {
             throw new CircularDependencyError();
         }
-        this.dependents.add(dependent);
+        this.#dependents.add(dependent);
     }
 
     public removeDependent(dependent: Dependent, promise = Promise.resolve()): void {
-        this.dependents.delete(dependent);
-        this.deferrer?.finally(promise);
+        this.#dependents.delete(dependent);
+        this.#deferrer?.finally(promise);
     }
 
     public invalidate(dependency?: Dependency<unknown>) {
         if (this.state === EffectState.Waiting) {
             this.state = EffectState.Scheduled;
-            for (const dependent of this.dependents) {
+            for (const dependent of this.#dependents) {
                 dependent.invalidate(this);
             }
         }
@@ -118,7 +120,7 @@ export default class Computed<T> extends Effect implements Dependent, Dependency
     }
 
     public reset() {
-        this._value = undefined;
+        this.#value = undefined;
         super.dispose();
     }
 

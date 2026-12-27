@@ -14,36 +14,52 @@ export enum EffectState {
 export const InSyncSymbol = Symbol('inSync');
 
 export default class Effect implements Dependent {
-    protected state = EffectState.Initial;
-    protected dependencies = new Map<Dependency<unknown>, boolean>();   // boolean indicates whether effect is in sync with the dependency
-    private abortHandler?: { promise: Promise<void>, abort: Function, aborted: boolean, controller: AbortController };
+    #effect: EffectFunc;
+    #computed: boolean;
+    #state = EffectState.Initial;
+    #dependencies = new Map<Dependency<unknown>, boolean>();   // boolean indicates whether effect is in sync with the dependency
+    #abortHandler?: { promise: Promise<void>, abort: Function, aborted: boolean, controller: AbortController };
 
-    constructor(private readonly effect: EffectFunc, private readonly computed = false) {
+    constructor(effect: EffectFunc, computed = false) {
+        this.#effect = effect;
+        this.#computed = computed;
         if (!computed) {
             this.run();
         }
+    }
+
+    protected get state(): EffectState {
+        return this.#state;
+    }
+
+    protected set state(state: EffectState) {
+        this.#state = state;
+    }
+
+    protected get dependencies() {
+        return this.#dependencies;
     }
 
     private innerTrackDependency(this: Effect, dependency?: Dependency<unknown>) {
         if (dependency === undefined) {
             return undefined;
         }
-        this.dependencies.set(dependency, true);
+        this.#dependencies.set(dependency, true);
         dependency.addDependent(this);
         return dependency.value;
     }
 
-    private trackDependency = this.innerTrackDependency.bind(this) as TrackValue;
+    #trackDependency = this.innerTrackDependency.bind(this) as TrackValue;
 
     run() {
-        let firstRun = this.state === EffectState.Initial;
-        let checkInSync = this.state === EffectState.Scheduled;
+        let firstRun = this.#state === EffectState.Initial;
+        let checkInSync = this.#state === EffectState.Scheduled;
 
-        this.state = EffectState.Running;
+        this.#state = EffectState.Running;
 
         const getResult = (): unknown | Promise<unknown> => {
             if (checkInSync) {
-                const dependenciesInSync = (iterator = this.dependencies.entries()): boolean | Promise<boolean> => {
+                const dependenciesInSync = (iterator = this.#dependencies.entries()): boolean | Promise<boolean> => {
                     const next = iterator.next();
                     if (next.done) {
                         return true;
@@ -52,7 +68,7 @@ export default class Effect implements Dependent {
                     const [d, inSync] = next.value;
 
                     const completeCheck = () => {
-                        if (!this.dependencies.get(d)) {
+                        if (!this.#dependencies.get(d)) {
                             return false;
                         }
                         return dependenciesInSync(iterator);
@@ -72,7 +88,7 @@ export default class Effect implements Dependent {
                 if (resultMaybePromise instanceof Promise) {
                     return resultMaybePromise.then(result => {
                         if (result) {
-                            this.state = EffectState.Waiting;
+                            this.#state = EffectState.Waiting;
                             return InSyncSymbol;
                         } else {
                             checkInSync = false;
@@ -80,13 +96,13 @@ export default class Effect implements Dependent {
                         }
                     });
                 } else if (resultMaybePromise) {
-                    this.state = EffectState.Waiting;
+                    this.#state = EffectState.Waiting;
                     return InSyncSymbol;
                 }
             }
 
             this.clearDependencies(runPromise);
-            this.abortHandler = (() => {
+            this.#abortHandler = (() => {
                 const handler = {
                     promise: undefined as unknown as Promise<void>,
                     abort: () => { },
@@ -104,17 +120,17 @@ export default class Effect implements Dependent {
             })();
 
             const completeRun = (resolve: boolean, result: unknown, err: unknown, async: boolean) => {
-                if (this.abortHandler!.aborted) {
+                if (this.#abortHandler!.aborted) {
                     firstRun = false;
                     checkInSync = false;
-                    if (this.computed || async) {
+                    if (this.#computed || async) {
                         return getResult();
                     }
                     return Promise.resolve().then(() => getResult());
                 }
 
-                this.state = EffectState.Waiting;
-                this.abortHandler = undefined;
+                this.#state = EffectState.Waiting;
+                this.#abortHandler = undefined;
                 resolveRunPromise();
 
                 if (resolve) {
@@ -125,9 +141,9 @@ export default class Effect implements Dependent {
             };
 
             try {
-                const resultMaybePromise = this.effect(this.trackDependency, firstRun, this.abortHandler.controller.signal);
+                const resultMaybePromise = this.#effect(this.#trackDependency, firstRun, this.#abortHandler.controller.signal);
                 if (resultMaybePromise instanceof Promise) {
-                    return Promise.race([resultMaybePromise, this.abortHandler!.promise])
+                    return Promise.race([resultMaybePromise, this.#abortHandler!.promise])
                         .then((result) => completeRun(true, result, undefined, true))
                         .catch((err) => completeRun(false, undefined, err, true));
                 }
@@ -145,36 +161,36 @@ export default class Effect implements Dependent {
     }
 
     private clearDependencies(promise?: Promise<void>) {
-        for (const dependency of this.dependencies.keys()) {
+        for (const dependency of this.#dependencies.keys()) {
             dependency.removeDependent(this, promise);
         }
-        this.dependencies.clear();
+        this.#dependencies.clear();
     }
 
     invalidate(dependency?: Dependency<unknown>) {
         if (dependency) {
-            this.dependencies.set(dependency, false);
+            this.#dependencies.set(dependency, false);
         }
 
-        if (this.state === EffectState.Running && !this.abortHandler?.aborted) {
-            this.abortHandler?.abort();
-        } else if (this.state === EffectState.Waiting) {
-            this.state = EffectState.Scheduled;
+        if (this.#state === EffectState.Running && !this.#abortHandler?.aborted) {
+            this.#abortHandler?.abort();
+        } else if (this.#state === EffectState.Waiting) {
+            this.#state = EffectState.Scheduled;
             Promise.resolve().then(this.run.bind(this));
         }
     }
 
     validate(dependency: Dependency<unknown>) {
-        this.dependencies.set(dependency, true);
+        this.#dependencies.set(dependency, true);
     }
 
     dispose() {
         this.clearDependencies();
 
-        this.abortHandler?.abort();
-        this.abortHandler = undefined;
+        this.#abortHandler?.abort();
+        this.#abortHandler = undefined;
 
-        this.state = EffectState.Initial;
+        this.#state = EffectState.Initial;
     }
 
 }

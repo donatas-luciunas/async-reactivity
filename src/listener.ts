@@ -4,35 +4,35 @@ import defaultIsEqual from "./defaultIsEqual.js";
 import { Deferrer } from "./deferrer.js";
 
 export default class Listener<T> extends Ref<T> {
-    private start: () => void;
-    private stop: () => void;
-    private listening = false;
-    private deferrer: Deferrer;
+    #start: () => void;
+    #stop: () => void;
+    #listening = false;
+    #deferrer: Deferrer;
 
     constructor(_value: T, start: () => void, stop: () => void, isEqual = defaultIsEqual<T>) {
         super(_value, isEqual);
 
-        this.start = start;
-        this.stop = stop;
+        this.#start = start;
+        this.#stop = stop;
 
-        this.deferrer = new Deferrer(() => {
+        this.#deferrer = new Deferrer(() => {
             if (this.dependents.size === 0) {
-                this.listening = false;
-                this.stop();
+                this.#listening = false;
+                this.#stop();
             }
         });
     }
 
     public addDependent(dependent: Dependent): void {
         super.addDependent(dependent);
-        if (!this.listening) {
-            this.listening = true;
-            this.start();
+        if (!this.#listening) {
+            this.#listening = true;
+            this.#start();
         }
     }
 
     public removeDependent(dependent: Dependent, promise = Promise.resolve()): void {
         super.removeDependent(dependent);
-        this.deferrer.finally(promise);
+        this.#deferrer.finally(promise);
     }
 }
