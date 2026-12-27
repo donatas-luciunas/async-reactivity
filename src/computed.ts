@@ -44,23 +44,31 @@ export default class Computed<T> extends Effect implements Dependent, Dependency
             this.#oldValue = this.#value!;
             const newValue = this.run() as T;
             if (newValue instanceof Promise) {
-                // @ts-expect-error
-                this.#value = Promise.allSettled([newValue, this.#oldValue])
+                // if invalidated again before the result is processed, it says nothing about the latest value
+                const validateDependents = () => {
+                    if (this.#value === value && this.state === EffectState.Waiting) {
+                        this.validateDependents();
+                    }
+                };
+                const value: unknown = Promise.allSettled([newValue, this.#oldValue])
                     .then(([newValueResult, oldValueResult]) => {
                         const newValue = newValueResult.status === 'fulfilled' ? newValueResult.value : newValueResult.reason;
                         const oldValue = oldValueResult.status === 'fulfilled' ? oldValueResult.value : oldValueResult.reason;
                         if (newValue === InSyncSymbol) {
-                            this.validateDependents();
-                            return oldValue;
+                            validateDependents();
+                            return oldValueResult.status === 'fulfilled' ? oldValue : Promise.reject(oldValue);
                         }
                         if (this.#dependents.size > 0 && newValueResult.status === oldValueResult.status && this.#isEqual(newValue, oldValue)) {
-                            this.validateDependents();
+                            validateDependents();
+                        } else {
+                            this.expireDependents();
                         }
                         if (this.state === EffectState.Waiting) {
                             this.#oldValue = undefined;
                         }
                         return newValueResult.status === 'fulfilled' ? newValue : Promise.reject(newValue);
                     });
+                this.#value = value as T;
             } else {
                 if (newValue === InSyncSymbol) {
                     this.validateDependents();
@@ -68,6 +76,8 @@ export default class Computed<T> extends Effect implements Dependent, Dependency
                     this.#value = newValue;
                     if (this.#dependents.size > 0 && this.#isEqual(newValue, this.#oldValue)) {
                         this.validateDependents();
+                    } else {
+                        this.expireDependents();
                     }
                 }
                 this.#oldValue = undefined;
@@ -80,6 +90,12 @@ export default class Computed<T> extends Effect implements Dependent, Dependency
     private validateDependents() {
         for (const dependent of this.#dependents) {
             dependent.validate(this);
+        }
+    }
+
+    private expireDependents() {
+        for (const dependent of this.#dependents) {
+            dependent.expire?.(this);
         }
     }
 

@@ -13,12 +13,42 @@ export enum EffectState {
 
 export const InSyncSymbol = Symbol('inSync');
 
+enum DependencyState {
+    Valid,          // effect has read the latest value
+    Invalidated,    // value the effect has read might be out of date
+    Expired,        // value the effect has read is out of date
+};
+
+interface AbortHandler {
+    promise: Promise<void>;
+    abort: () => void;
+    aborted: boolean;
+    controller: AbortController;
+}
+
+const createAbortHandler = (): AbortHandler => {
+    const handler: AbortHandler = {
+        promise: undefined as unknown as Promise<void>,
+        abort: () => { },
+        aborted: false,
+        controller: new AbortController()
+    };
+    handler.promise = new Promise<void>((resolve) => {
+        handler.abort = () => {
+            handler.aborted = true;
+            handler.controller.abort();
+            resolve();
+        };
+    });
+    return handler;
+};
+
 export default class Effect implements Dependent {
     #effect: EffectFunc;
     #computed: boolean;
     #state = EffectState.Initial;
-    #dependencies = new Map<Dependency<unknown>, boolean>();   // boolean indicates whether effect is in sync with the dependency
-    #abortHandler?: { promise: Promise<void>, abort: Function, aborted: boolean, controller: AbortController };
+    #dependencies = new Map<Dependency<unknown>, DependencyState>();
+    #abortHandler?: AbortHandler;
     #currentRun?: symbol;   // replaced by a new run, cleared by dispose
 
     constructor(effect: EffectFunc, computed = false) {
@@ -45,7 +75,7 @@ export default class Effect implements Dependent {
         if (dependency === undefined) {
             return undefined;
         }
-        this.#dependencies.set(dependency, true);
+        this.#dependencies.set(dependency, DependencyState.Valid);
         dependency.addDependent(this);
         return dependency.value;
     }
@@ -66,46 +96,27 @@ export default class Effect implements Dependent {
 
         const getResult = (): unknown | Promise<unknown> => {
             if (checkInSync) {
-                const dependenciesInSync = (iterator = this.#dependencies.entries()): boolean | Promise<boolean> => {
-                    const next = iterator.next();
-                    if (next.done) {
-                        return true;
+                const abortHandler = this.#abortHandler = createAbortHandler();
+
+                const completeCheck = (inSync: boolean) => {
+                    if (abortHandler.aborted && !isStale()) {
+                        // invalidated while checking, check again with the latest values
+                        return getResult();
                     }
-
-                    const [d, inSync] = next.value;
-
-                    const completeCheck = () => {
-                        if (!this.#dependencies.get(d)) {
-                            return false;
-                        }
-                        return dependenciesInSync(iterator);
-                    };
-
-                    if (!inSync) {
-                        const result = d.value;
-                        if (result instanceof Promise) {
-                            return result.then(completeCheck);
-                        }
+                    if (inSync && !isStale()) {
+                        this.#state = EffectState.Waiting;
+                        this.#abortHandler = undefined;
+                        return InSyncSymbol;
                     }
-
-                    return completeCheck();
+                    checkInSync = false;
+                    return getResult();
                 };
 
-                const resultMaybePromise = dependenciesInSync();
-                if (resultMaybePromise instanceof Promise) {
-                    return resultMaybePromise.then(result => {
-                        if (result && !isStale()) {
-                            this.#state = EffectState.Waiting;
-                            return InSyncSymbol;
-                        } else {
-                            checkInSync = false;
-                            return getResult();
-                        }
-                    });
-                } else if (resultMaybePromise) {
-                    this.#state = EffectState.Waiting;
-                    return InSyncSymbol;
+                const inSyncMaybePromise = this.dependenciesInSync(abortHandler);
+                if (inSyncMaybePromise instanceof Promise) {
+                    return inSyncMaybePromise.then(completeCheck);
                 }
+                return completeCheck(inSyncMaybePromise);
             }
 
             if (isStale()) {
@@ -115,22 +126,7 @@ export default class Effect implements Dependent {
             }
 
             this.clearDependencies(runPromise);
-            const abortHandler = this.#abortHandler = (() => {
-                const handler = {
-                    promise: undefined as unknown as Promise<void>,
-                    abort: () => { },
-                    aborted: false,
-                    controller: new AbortController()
-                };
-                handler.promise = new Promise<void>((resolve) => {
-                    handler.abort = () => {
-                        handler.aborted = true;
-                        handler.controller.abort();
-                        resolve();
-                    };
-                });
-                return handler;
-            })();
+            const abortHandler = this.#abortHandler = createAbortHandler();
 
             const completeRun = (resolve: boolean, result: unknown, err: unknown, async: boolean) => {
                 if (isStale()) {
@@ -183,6 +179,55 @@ export default class Effect implements Dependent {
         return getResult();
     }
 
+    private dependenciesInSync(abortHandler: AbortHandler): boolean | Promise<boolean> {
+        // only Computed can turn out to be unchanged, there is no need to wait for anything else
+        for (const [dependency, state] of this.#dependencies) {
+            if (state === DependencyState.Expired || state === DependencyState.Invalidated && !(dependency instanceof Effect)) {
+                return false;
+            }
+        }
+
+        const isValid = (dependency: Dependency<unknown>) => this.#dependencies.get(dependency) === DependencyState.Valid;
+        const iterator = this.#dependencies.entries();
+        const checkNext = (): boolean | Promise<boolean> => {
+            for (const [dependency, state] of iterator) {
+                if (state === DependencyState.Valid) {
+                    continue;
+                }
+
+                let result: unknown;
+                try {
+                    result = dependency.value;
+                } catch (err) {
+                    // same as when the effect function throws, later changes must be able to run it again
+                    if (this.#currentRun) {    // not disposed
+                        this.#state = EffectState.Waiting;
+                        this.#abortHandler = undefined;
+                    }
+                    throw err;
+                }
+
+                // result does not matter, check will be restarted
+                if (abortHandler.aborted) {
+                    return false;
+                }
+                // might be validated synchronously, even if the value is a pending promise
+                if (isValid(dependency)) {
+                    continue;
+                }
+                if (!(result instanceof Promise)) {
+                    return false;
+                }
+
+                const completeWait = () =>
+                    !abortHandler.aborted && isValid(dependency) && checkNext();
+                return Promise.race([result, abortHandler.promise]).then(completeWait, completeWait);
+            }
+            return true;
+        };
+        return checkNext();
+    }
+
     private clearDependencies(promise?: Promise<void>) {
         for (const dependency of this.#dependencies.keys()) {
             dependency.removeDependent(this, promise);
@@ -191,8 +236,9 @@ export default class Effect implements Dependent {
     }
 
     invalidate(dependency?: Dependency<unknown>) {
-        if (dependency) {
-            this.#dependencies.set(dependency, false);
+        // once expired, it stays expired until the effect reads it again
+        if (dependency && this.#dependencies.get(dependency) !== DependencyState.Expired) {
+            this.#dependencies.set(dependency, DependencyState.Invalidated);
         }
 
         if (this.#state === EffectState.Running && !this.#abortHandler?.aborted) {
@@ -209,7 +255,17 @@ export default class Effect implements Dependent {
     }
 
     validate(dependency: Dependency<unknown>) {
-        this.#dependencies.set(dependency, true);
+        // when already expired, the value is equal to one that the effect has not read
+        if (this.#dependencies.get(dependency) === DependencyState.Invalidated) {
+            this.#dependencies.set(dependency, DependencyState.Valid);
+        }
+    }
+
+    expire(dependency: Dependency<unknown>) {
+        // when valid, the effect has already read the new value
+        if (this.#dependencies.get(dependency) === DependencyState.Invalidated) {
+            this.#dependencies.set(dependency, DependencyState.Expired);
+        }
     }
 
     dispose() {
