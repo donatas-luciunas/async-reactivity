@@ -166,3 +166,54 @@ describe('dispose while running', function () {
         assert.strictEqual(await computed.value, 3);
     });
 });
+
+describe('dispose while scheduled', function () {
+    it('effect does not run again', async function () {
+        const a = new Ref(1);
+        let runs = 0;
+        const effect = new Effect(value => {
+            value(a);
+            runs++;
+        });
+
+        a.value = 2;
+        effect.dispose();
+        await wait();
+        assert.strictEqual(runs, 1);
+
+        a.value = 3;
+        await wait();
+        assert.strictEqual(runs, 1);
+    });
+
+    it('watcher is not called and listener is stopped', async function () {
+        let started = 0;
+        let stopped = 0;
+        const listener = new Listener(1, () => { started++; }, () => { stopped++; });
+        const values: number[] = [];
+        const watcher = new Watcher(listener, value => { values.push(value); });
+
+        listener.value = 2;
+        watcher.dispose();
+        await wait();
+        assert.deepStrictEqual(values, [1]);
+        assert.strictEqual(started, 1);
+        assert.strictEqual(stopped, 1);
+    });
+
+    it('effect runs once when run manually before the scheduled run', async function () {
+        const a = new Ref(1);
+        const values: number[] = [];
+        const effect = new Effect(value => { values.push(value(a)); });
+
+        a.value = 2;
+        effect.dispose();
+        effect.run();
+        await wait();
+        assert.deepStrictEqual(values, [1, 2]);
+
+        a.value = 3;
+        await wait();
+        assert.deepStrictEqual(values, [1, 2, 3]);
+    });
+});

@@ -199,7 +199,12 @@ export default class Effect implements Dependent {
             this.#abortHandler?.abort();
         } else if (this.#state === EffectState.Waiting) {
             this.#state = EffectState.Scheduled;
-            Promise.resolve().then(this.run.bind(this));
+            Promise.resolve().then(() => {
+                // might be disposed or already run in the meantime
+                if (this.#state === EffectState.Scheduled) {
+                    return this.run();
+                }
+            });
         }
     }
 
