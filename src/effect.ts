@@ -19,6 +19,7 @@ export default class Effect implements Dependent {
     #state = EffectState.Initial;
     #dependencies = new Map<Dependency<unknown>, boolean>();   // boolean indicates whether effect is in sync with the dependency
     #abortHandler?: { promise: Promise<void>, abort: Function, aborted: boolean, controller: AbortController };
+    #currentRun?: symbol;   // replaced by a new run, cleared by dispose
 
     constructor(effect: EffectFunc, computed = false) {
         this.#effect = effect;
@@ -57,6 +58,12 @@ export default class Effect implements Dependent {
 
         this.#state = EffectState.Running;
 
+        const run = this.#currentRun = Symbol();
+        // once disposed (or replaced by a new run) this run must not change state or track dependencies
+        const isStale = () => this.#currentRun !== run;
+        const trackDependency = ((dependency?: Dependency<unknown>) =>
+            isStale() ? dependency?.value : this.#trackDependency(dependency)) as TrackValue;
+
         const getResult = (): unknown | Promise<unknown> => {
             if (checkInSync) {
                 const dependenciesInSync = (iterator = this.#dependencies.entries()): boolean | Promise<boolean> => {
@@ -87,7 +94,7 @@ export default class Effect implements Dependent {
                 const resultMaybePromise = dependenciesInSync();
                 if (resultMaybePromise instanceof Promise) {
                     return resultMaybePromise.then(result => {
-                        if (result) {
+                        if (result && !isStale()) {
                             this.#state = EffectState.Waiting;
                             return InSyncSymbol;
                         } else {
@@ -101,8 +108,14 @@ export default class Effect implements Dependent {
                 }
             }
 
+            if (isStale()) {
+                resolveRunPromise();
+                // computed value might still be awaited
+                return this.#computed ? this.#effect(trackDependency, firstRun, new AbortController().signal) : undefined;
+            }
+
             this.clearDependencies(runPromise);
-            this.#abortHandler = (() => {
+            const abortHandler = this.#abortHandler = (() => {
                 const handler = {
                     promise: undefined as unknown as Promise<void>,
                     abort: () => { },
@@ -120,7 +133,16 @@ export default class Effect implements Dependent {
             })();
 
             const completeRun = (resolve: boolean, result: unknown, err: unknown, async: boolean) => {
-                if (this.#abortHandler!.aborted) {
+                if (isStale()) {
+                    resolveRunPromise();
+                    // nobody awaits a stale effect, its rejection (most likely AbortError) would be unhandled
+                    if (resolve || (async && !this.#computed)) {
+                        return result;
+                    }
+                    throw err;
+                }
+
+                if (abortHandler.aborted) {
                     firstRun = false;
                     checkInSync = false;
                     if (this.#computed || async) {
@@ -141,10 +163,11 @@ export default class Effect implements Dependent {
             };
 
             try {
-                const resultMaybePromise = this.#effect(this.#trackDependency, firstRun, this.#abortHandler.controller.signal);
+                const resultMaybePromise = this.#effect(trackDependency, firstRun, abortHandler.controller.signal);
                 if (resultMaybePromise instanceof Promise) {
-                    return Promise.race([resultMaybePromise, this.#abortHandler!.promise])
-                        .then((result) => completeRun(true, result, undefined, true))
+                    return Promise.race([resultMaybePromise, abortHandler.promise])
+                        // computed value might still be awaited, so stale run has to provide the actual result
+                        .then((result) => completeRun(true, isStale() && this.#computed ? resultMaybePromise : result, undefined, true))
                         .catch((err) => completeRun(false, undefined, err, true));
                 }
                 return completeRun(true, resultMaybePromise, undefined, false);
@@ -185,6 +208,7 @@ export default class Effect implements Dependent {
     }
 
     dispose() {
+        this.#currentRun = undefined;
         this.clearDependencies();
 
         this.#abortHandler?.abort();
