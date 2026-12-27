@@ -1,6 +1,6 @@
 {
   "name": "async-reactivity",
-  "version": "2.2.3",
+  "version": "2.3.0",
   "description": "",
   "main": "lib/index.js",
   "types": "types/index.d.ts",
